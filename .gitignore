@@ -1,0 +1,15 @@
+# Python virtual environment (never commit; it's large and machine-specific)
+.venv/
+
+# Python cache files created automatically when code runs
+__pycache__/
+*.pyc
+
+# Test and tool caches
+.pytest_cache/
+
+# Secrets and local settings (API keys, passwords)
+.env
+
+# Local database file we may create later
+*.db
