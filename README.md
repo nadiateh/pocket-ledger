@@ -1,5 +1,7 @@
 # Pocket Ledger
 
+![CI](https://github.com/nadiateh/pocket-ledger/actions/workflows/ci.yml/badge.svg)
+
 A small expense-tracking REST API buildt with FastAPI and PostgreSql. Register, log in with a JWT, then add, list, update and delete your own expenses and see monthly totals per category.
 
 ## Features
