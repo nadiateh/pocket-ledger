@@ -1,103 +1,157 @@
 import datetime
+from contextlib import asynccontextmanager
 from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.security import OAuth2PasswordRequestForm
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
+from app import models
 from app.auth import (
-    USERS,
     create_access_token,
     get_current_user,
     hash_password,
     verify_password,
 )
+from app.database import Base, engine, get_db
 
-app = FastAPI(title="Pocket Ledger", version="0.3.0")
-protected = [Depends(get_current_user)]
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Runs once at startup: create any missing tables.
+    Base.metadata.create_all(bind=engine)
+    yield
+
+
+app = FastAPI(title="Pocket Ledger", version="0.4.0", lifespan=lifespan)
+
 Category = Literal["food", "transport", "bills", "shopping", "health", "other"]
 
+
 class ExpenseIn(BaseModel):
-    """What a client send when creating or replacing an expense."""
+    """What a client sends when creating or replacing an expense."""
 
     amount: float = Field(gt=0, description="Amount in PHP, must be above 0")
     category: Category
     note: str = Field(default="", max_length=200)
     date: datetime.date
 
+
 class Expense(ExpenseIn):
     """What the API returns: the same fields plus the id the server chose."""
 
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
+
 
 class UserIn(BaseModel):
     username: str = Field(min_length=3, max_length=30)
     password: str = Field(min_length=8, max_length=100)
 
+
 class Token(BaseModel):
     access_token: str
     token_type: str
 
-# Temporary in-memory storage.
 
-EXPENSES: list[Expense] = [
-    Expense(id=1, amount=120.50, category="food", note="Lunch", date="2026-12-01"),
-    Expense(id=2, amount=45.00, category="transport", note="Tricycle", date="2026-12-01"),
-    Expense(id=3, amount=899.00, category="bills", note="Internet", date="2026-12-02"),
-]
+def get_own_expense(db: Session, expense_id: int, user: models.User) -> models.Expense:
+    expense = db.scalar(
+        select(models.Expense).where(
+            models.Expense.id == expense_id,
+            models.Expense.user_id == user.id,
+        )
+    )
+    if expense is None:
+        raise HTTPException(status_code=404, detail="Expense not found")
+    return expense
 
-def find_index(expense_id: int) -> int:
-    for index, expense in enumerate(EXPENSES):
-        if expense.id == expense_id:
-            return index
-    raise HTTPException(status_code=404, detail="Expense not found")
-
-def next_id() -> int:
-    return max((e.id for e in EXPENSES), default=0) + 1
 
 @app.get("/")
 def read_root():
     return {"status": "ok", "app": "Pocket Ledger"}
 
+
 @app.post("/register", status_code=201)
-def register(user: UserIn):
-    if user.username in USERS:
+def register(user: UserIn, db: Session = Depends(get_db)):
+    existing = db.scalar(select(models.User).where(models.User.username == user.username))
+    if existing is not None:
         raise HTTPException(status_code=409, detail="Username already taken")
-    USERS[user.username] = hash_password(user.password)
+    db.add(models.User(username=user.username, password_hash=hash_password(user.password)))
+    db.commit()
     return {"username": user.username}
 
+
 @app.post("/login", response_model=Token)
-def login(form: OAuth2PasswordRequestForm = Depends()):
-    hashed = USERS.get(form.username)
-    if hashed is None or not verify_password(form.password, hashed):
+def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    user = db.scalar(select(models.User).where(models.User.username == form.username))
+    if user is None or not verify_password(form.password, user.password_hash):
         raise HTTPException(
             status_code=401,
             detail="Wrong username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return Token(access_token=create_access_token(form.username), token_type="bearer")
+    return Token(access_token=create_access_token(user.username), token_type="bearer")
 
-@app.get("/expenses", response_model=list[Expense], dependencies=protected)
-def list_expenses():
-    return EXPENSES
 
-@app.get("/expenses/{expense_id}", response_model=Expense, dependencies=protected)
-def list_expenses(expense_id: int):
-    return EXPENSES[find_index(expense_id)]
+@app.get("/expenses", response_model=list[Expense])
+def list_expenses(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    query = (
+        select(models.Expense)
+        .where(models.Expense.user_id == current_user.id)
+        .order_by(models.Expense.id)
+    )
+    return db.scalars(query).all()
 
-@app.post("/expenses", response_model=Expense, status_code=201, dependencies=protected)
-def create_expense(payload: ExpenseIn):
-    expense = Expense(id=next_id(), **payload.model_dump())
-    EXPENSES.append(expense)
+
+@app.get("/expenses/{expense_id}", response_model=Expense)
+def get_expense(
+    expense_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    return get_own_expense(db, expense_id, current_user)
+
+
+@app.post("/expenses", response_model=Expense, status_code=201)
+def create_expense(
+    payload: ExpenseIn,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    expense = models.Expense(user_id=current_user.id, **payload.model_dump())
+    db.add(expense)
+    db.commit()
+    db.refresh(expense)
     return expense
 
-@app.put("/expenses/{expense_id}", response_model=Expense, dependencies=protected)
-def replace_expense(expense_id: int, payload: ExpenseIn):
-    index = find_index(expense_id)
-    updated = Expense(id=expense_id, **payload.model_dump())
-    EXPENSES[index] = updated
-    return updated
 
-@app.delete("/expenses/{expense_id}", status_code=204, dependencies=protected)
-def delete_expense(expense_id: int):
-    EXPENSES.pop(find_index(expense_id))
+@app.put("/expenses/{expense_id}", response_model=Expense)
+def replace_expense(
+    expense_id: int,
+    payload: ExpenseIn,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    expense = get_own_expense(db, expense_id, current_user)
+    for field, value in payload.model_dump().items():
+        setattr(expense, field, value)
+    db.commit()
+    db.refresh(expense)
+    return expense
+
+
+@app.delete("/expenses/{expense_id}", status_code=204)
+def delete_expense(
+    expense_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    expense = get_own_expense(db, expense_id, current_user)
+    db.delete(expense)
+    db.commit()
