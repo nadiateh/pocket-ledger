@@ -16,7 +16,7 @@ def add_expense(client, headers, **overrides):
 def test_health_check_is_public(client):
     response = client.get("/")
     assert response.status_code == 200
-    assert response.json()["status"] == "broken"
+    assert response.json()["status"] == "ok"
 
 
 def test_expenses_require_login(client):
