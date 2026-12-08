@@ -1,5 +1,5 @@
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import jwt
 from dotenv import load_dotenv
@@ -34,7 +34,7 @@ def verify_password(password: str, hashed: str) -> bool:
 
 
 def create_access_token(username: str) -> str:
-    expires = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_MINUTES)
+    expires = datetime.now(UTC) + timedelta(minutes=ACCESS_TOKEN_MINUTES)
     payload = {"sub": username, "exp": expires}
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
